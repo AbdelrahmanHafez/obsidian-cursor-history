@@ -8,6 +8,8 @@ export interface Selection {
 export interface HistoryEntry {
 	filePath: string;
 	selection: Selection;
+	/** Reading view position, in lines from the top. Unset for editor positions. */
+	scroll?: number;
 }
 
 const MAX_STACK_SIZE = 200;

@@ -31,6 +31,8 @@ The demo moves through several saved positions inside long notes, then crosses b
 - Navigates backward and forward through recent cursor and selection locations
 - Groups ordinary movements within 10 lines into one stop, while deliberate jumps create new stops
 - Creates a new stop when you change files
+- Returns to the internal link you followed, even when the cursor was somewhere else
+- Returns to your reading position after you follow a link or footnote in Reading view
 - Keeps up to 200 positions for the current Obsidian session
 
 Going back and then navigating somewhere new clears the forward history, matching browser behavior.

@@ -1,11 +1,11 @@
-import { MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
+import { EditorPosition, MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
 import { keymap } from '@codemirror/view';
 import { EditorView, ViewUpdate } from '@codemirror/view';
 import { Extension } from '@codemirror/state';
 import { NavigationStack, HistoryEntry } from './navigation-stack';
 import { shouldCreateNewEntry } from './selection-state';
 import { ObsidianHotkey, resolveHotkeys } from './hotkeys';
-import { isJumpTransaction } from './selection-events';
+import { isJumpTransaction, isOrdinaryTransaction } from './selection-events';
 
 // --- Obsidian type augmentation for undocumented APIs ---
 
@@ -22,13 +22,22 @@ const DEFAULT_HOTKEYS: Record<string, ObsidianHotkey[]> = {
 	'cursor-history:go-forward': [{ modifiers: ['Ctrl', 'Mod'], key: 'ArrowRight' }],
 };
 
+const LINK_SELECTOR = '.internal-link, .footnote-link, .cm-hmd-internal-link, .cm-link, .cm-footref';
+
 type NavigationDirection = 'back' | 'forward';
+
+interface ClickedLink {
+	view: MarkdownView;
+	origin: HistoryEntry;
+	userScrolled: boolean;
+}
 
 // --- Plugin ---
 
 export default class CursorHistoryPlugin extends Plugin {
 	private navStack = new NavigationStack();
 	private currentState: HistoryEntry | null = null;
+	private clickedLink: ClickedLink | null = null;
 	private isNavigating = false;
 	private hotkeyExtension: Extension[] = [];
 	private navigationQueue: NavigationDirection[] = [];
@@ -57,6 +66,8 @@ export default class CursorHistoryPlugin extends Plugin {
 			{ capture: true }
 		);
 
+		this.trackClickedLinks();
+
 		// Listen for pane switches
 		this.registerEvent(
 			this.app.workspace.on('active-leaf-change', () => {
@@ -79,6 +90,12 @@ export default class CursorHistoryPlugin extends Plugin {
 				if (this.isNavigating) return;
 				if (!update.selectionSet) return;
 
+				// Obsidian does not annotate the selection change of a same-note link
+				if (this.clickedLink && !update.transactions.some(isOrdinaryTransaction)) {
+					this.recordFollowedLink();
+					return;
+				}
+
 				const isJump = update.transactions.some(isJumpTransaction);
 
 				this.recordCurrentPosition(isJump);
@@ -94,6 +111,60 @@ export default class CursorHistoryPlugin extends Plugin {
 		this.registerEvent(
 			this.app.workspace.on('layout-change', () => this.buildKeymap())
 		);
+	}
+
+	// A click only marks a possible origin. It enters the history when the link navigates.
+	private trackClickedLinks(): void {
+		for (const eventName of ['pointerdown', 'keydown'] as const) {
+			this.registerDomEvent(
+				document,
+				eventName,
+				() => { this.clickedLink = null; },
+				{ capture: true }
+			);
+		}
+
+		this.registerDomEvent(
+			document,
+			'wheel',
+			() => { if (this.clickedLink) this.clickedLink.userScrolled = true; },
+			{ capture: true, passive: true }
+		);
+
+		for (const eventName of ['click', 'auxclick'] as const) {
+			this.registerDomEvent(
+				document,
+				eventName,
+				(event) => { this.clickedLink = this.findClickedLink(event); },
+				{ capture: true }
+			);
+		}
+
+		// Same-note links in Reading view only scroll
+		this.registerDomEvent(
+			document,
+			'scroll',
+			(event) => {
+				const link = this.clickedLink;
+				if (this.isNavigating || !link || link.userScrolled) return;
+				if (link.view.getMode() !== 'preview') return;
+				if (link.view.contentEl.contains(event.target as Node)) this.recordFollowedLink();
+			},
+			{ capture: true, passive: true }
+		);
+	}
+
+	private findClickedLink(event: MouseEvent): ClickedLink | null {
+		const link = (event.target as HTMLElement).closest<HTMLElement>(LINK_SELECTOR);
+		if (!link) return null;
+
+		let clickedLink: ClickedLink | null = null;
+		this.app.workspace.iterateAllLeaves(({ view }) => {
+			if (!(view instanceof MarkdownView) || !view.containerEl.contains(link)) return;
+			const origin = getLinkEntry(view, link);
+			if (origin) clickedLink = { view, origin, userScrolled: false };
+		});
+		return clickedLink;
 	}
 
 	private buildKeymap(): void {
@@ -176,9 +247,23 @@ export default class CursorHistoryPlugin extends Plugin {
 	}
 
 	private recordCurrentPosition(isJump = false): void {
-		const entry = this.getActiveEntry();
-		if (!entry) return;
+		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (this.clickedLink && !isShowingOrigin(view, this.clickedLink)) {
+			this.recordFollowedLink();
+			return;
+		}
 
+		const entry = getEntry(view);
+		if (entry) this.record(entry, isJump);
+	}
+
+	private recordFollowedLink(): void {
+		if (this.clickedLink) this.record(this.clickedLink.origin);
+		this.clickedLink = null;
+		this.recordCurrentPosition(true);
+	}
+
+	private record(entry: HistoryEntry, isJump = false): void {
 		if (shouldCreateNewEntry(this.currentState, entry, isJump)) {
 			this.navStack.push(entry);
 		} else {
@@ -188,42 +273,31 @@ export default class CursorHistoryPlugin extends Plugin {
 		this.currentState = entry;
 	}
 
-	private getActiveEntry(): HistoryEntry | null {
-		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (!view?.file) return null;
+	private recordPositionBeforeLeaving(): void {
+		const current = getEntry(this.app.workspace.getActiveViewOfType(MarkdownView));
+		if (!current) return;
 
-		const editor = view.editor;
-		const from = editor.getCursor('from');
-		const to = editor.getCursor('to');
+		if (current.filePath === this.currentState?.filePath) {
+			const isReading = current.scroll !== undefined;
+			const wasReading = this.currentState.scroll !== undefined;
+			// Changing the view mode is not a navigation
+			if (isReading !== wasReading) return;
+			// The restored scroll position may not be applied yet
+			if (isReading && this.isNavigating) return;
+		}
 
-		return {
-			filePath: view.file.path,
-			selection: {
-				startLine: from.line,
-				startCol: from.ch,
-				endLine: to.line,
-				endCol: to.ch,
-			},
-		};
+		this.record(current);
 	}
 
 	private async goBack(): Promise<void> {
-		const current = this.getActiveEntry();
-		if (current && shouldCreateNewEntry(this.currentState, current)) {
-			this.navStack.push(current);
-			this.currentState = current;
-		}
+		this.recordPositionBeforeLeaving();
 
 		const entry = this.navStack.goBack();
 		if (entry) await this.navigateTo(entry);
 	}
 
 	private async goForward(): Promise<void> {
-		const current = this.getActiveEntry();
-		if (current && shouldCreateNewEntry(this.currentState, current)) {
-			this.navStack.push(current);
-			this.currentState = current;
-		}
+		this.recordPositionBeforeLeaving();
 
 		const entry = this.navStack.goForward();
 		if (entry) await this.navigateTo(entry);
@@ -266,7 +340,51 @@ export default class CursorHistoryPlugin extends Plugin {
 	}
 }
 
-function restorePosition(view: MarkdownView, { selection }: HistoryEntry): void {
+function isShowingOrigin(view: MarkdownView | null, link: ClickedLink): boolean {
+	return view === link.view && view.file?.path === link.origin.filePath;
+}
+
+function getLinkEntry(view: MarkdownView, link: HTMLElement): HistoryEntry | null {
+	if (!view.file || view.getMode() === 'preview') return getEntry(view);
+
+	const editorView = EditorView.findFromDOM(view.contentEl);
+	if (!editorView?.contentDOM.contains(link)) return null;
+
+	const position = view.editor.offsetToPos(editorView.posAtDOM(link));
+	return createEntry(view.file, position);
+}
+
+function getEntry(view: MarkdownView | null): HistoryEntry | null {
+	if (!view?.file) return null;
+
+	if (view.getMode() === 'preview') {
+		// Obsidian returns null until the note is rendered
+		const scroll = view.previewMode.getScroll() ?? 0;
+		return { ...createEntry(view.file, { line: Math.floor(scroll), ch: 0 }), scroll };
+	}
+
+	return createEntry(view.file, view.editor.getCursor('from'), view.editor.getCursor('to'));
+}
+
+function createEntry(file: TFile, from: EditorPosition, to = from): HistoryEntry {
+	return {
+		filePath: file.path,
+		selection: {
+			startLine: from.line,
+			startCol: from.ch,
+			endLine: to.line,
+			endCol: to.ch,
+		},
+	};
+}
+
+function restorePosition(view: MarkdownView, { selection, scroll }: HistoryEntry): void {
+	if (view.getMode() === 'preview') {
+		// Unlike previewMode.applyScroll, this waits until the note is rendered
+		view.setEphemeralState({ scroll: scroll ?? selection.startLine, focus: true });
+		return;
+	}
+
 	const from = { line: selection.startLine, ch: selection.startCol };
 	const to = { line: selection.endLine, ch: selection.endCol };
 

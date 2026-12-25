@@ -25,6 +25,9 @@ export function shouldCreateNewEntry(
 	if (!current) return true;
 	if (current.filePath !== incoming.filePath) return true;
 
+	// Scrolling a Reading view moves the current stop instead of adding one
+	if (current.scroll !== undefined && incoming.scroll !== undefined && !isJump) return false;
+
 	const result = compareSelections(current.selection, incoming.selection);
 
 	// Jumps (link clicks, go-to-heading) bypass the SIMILAR threshold
