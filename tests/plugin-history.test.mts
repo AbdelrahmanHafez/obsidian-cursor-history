@@ -359,6 +359,80 @@ describe('Cursor History plugin lifecycle', () => {
 		});
 	}
 
+	it('reaches the exact reading position once the note layout settles', async () => {
+		// Arrange
+		const { getPane, returnToFootnote, runFrames } = createTestContext({ mode: 'preview' });
+		const pane = getPane();
+
+		// Act
+		await returnToFootnote({ reachableScroll: 169.9 });
+		pane.reachableScroll = Infinity;
+		runFrames(1);
+
+		// Assert
+		assert.equal(pane.scroll, 185.025);
+	});
+
+	it('reaches the reading position when the note renders several frames later', async () => {
+		// Arrange
+		const { getPane, returnToFootnote, runFrames } = createTestContext({ mode: 'preview' });
+		const pane = getPane();
+
+		// Act
+		await returnToFootnote({ reachableScroll: 0 });
+		runFrames(5);
+		pane.reachableScroll = Infinity;
+		runFrames(1);
+
+		// Assert
+		assert.equal(pane.scroll, 185.025);
+	});
+
+	const interruptions: Array<{
+		description: string;
+		interrupt: (context: ReturnType<typeof createTestContext>) => unknown;
+	}> = [
+		{ description: 'another navigation', interrupt: ({ runCommand }) => runCommand('go-back') },
+		{
+			description: 'a pane change',
+			interrupt: ({ switchToNewPane }) =>
+				switchToNewPane({ filePath: 'Reviews/Friday Review.md', line: 0 }),
+		},
+		{
+			description: 'another note opening',
+			interrupt: ({ openFile }) => openFile('Reviews/Friday Review.md'),
+		},
+		{
+			description: 'a switch to editing',
+			interrupt: ({ getPane }) => { getPane().mode = 'source'; },
+		},
+		{ description: 'the plugin unloading', interrupt: ({ plugin }) => plugin.onunload() },
+		{ description: 'a wheel scroll', interrupt: ({ dispatchDomEvent }) => dispatchDomEvent('wheel') },
+		{ description: 'a key press', interrupt: ({ dispatchDomEvent }) => dispatchDomEvent('keydown') },
+		{ description: 'a tap', interrupt: ({ dispatchDomEvent }) => dispatchDomEvent('pointerdown') },
+		{
+			description: 'the position staying out of reach',
+			interrupt: ({ runFrames }) => runFrames(60),
+		},
+	];
+	for (const { description, interrupt } of interruptions) {
+		it(`stops adjusting the reading position after ${description}`, async () => {
+			// Arrange
+			const context = createTestContext({ mode: 'preview' });
+			const pane = context.getPane();
+			await context.returnToFootnote({ reachableScroll: 169.9 });
+
+			// Act
+			await interrupt(context);
+			pane.scroll = 60;
+			pane.reachableScroll = Infinity;
+			context.runFrames(1);
+
+			// Assert
+			assert.notEqual(pane.scroll, 185.025);
+		});
+	}
+
 	it('remembers a followed link when the trackpad still scrolls after the click', async () => {
 		// Arrange
 		const { clickLink, dispatchDomEvent, getPane, openFile, runCommand, triggerLayoutReady } =
@@ -431,12 +505,14 @@ describe('Cursor History plugin lifecycle', () => {
 
 	it('keeps forward history after switching between editing and Reading view', async () => {
 		// Arrange
-		const { getPane, moveCursor, openFile, runCommand, triggerLayoutReady } = createTestContext();
+		const { finishCooldown, getPane, moveCursor, openFile, runCommand, triggerLayoutReady } =
+			createTestContext();
 		const pane = getPane();
 		triggerLayoutReady();
 		moveCursor(80);
 		openFile('Projects/Aurora Launch.md');
 		await runCommand('go-back');
+		finishCooldown();
 
 		// Act
 		pane.mode = 'preview';
@@ -463,6 +539,7 @@ describe('Cursor History plugin lifecycle', () => {
 		const openedFilePaths: string[] = [];
 		const panes: MockMarkdownView[] = [];
 		const timers: Array<() => void> = [];
+		const frames: Array<() => void> = [];
 
 		class MockTFile {
 			path: string;
@@ -478,6 +555,7 @@ describe('Cursor History plugin lifecycle', () => {
 			ch = 0;
 			mode = mode;
 			scroll = 0;
+			reachableScroll = Infinity;
 			focused = true;
 			focusCount = 0;
 			scrollCount = 0;
@@ -499,7 +577,12 @@ describe('Cursor History plugin lifecycle', () => {
 					this.ch = from.ch;
 				},
 			};
-			previewMode = { getScroll: () => this.scroll };
+			previewMode = {
+				applyScroll: (scroll: number) => {
+					this.scroll = Math.min(scroll, this.reachableScroll);
+				},
+				getScroll: () => this.scroll,
+			};
 			containerEl = { contains: (element: MockElement) => element.pane === this };
 			contentEl = this.containerEl;
 			leaf = {
@@ -527,7 +610,7 @@ describe('Cursor History plugin lifecycle', () => {
 			}
 
 			setEphemeralState({ scroll }: { scroll: number }) {
-				this.scroll = scroll;
+				this.previewMode.applyScroll(scroll);
 			}
 		}
 
@@ -556,6 +639,8 @@ describe('Cursor History plugin lifecycle', () => {
 			addCommand(command: { id: string; callback: () => void }) {
 				commands.set(command.id, command);
 			}
+
+			onunload() {}
 
 			registerEvent() {}
 
@@ -652,7 +737,10 @@ describe('Cursor History plugin lifecycle', () => {
 			},
 			setTimeout,
 			document: {},
-			window: { setTimeout: (callback: () => void) => timers.push(callback) },
+			window: {
+				requestAnimationFrame: (callback: () => void) => frames.push(callback),
+				setTimeout: (callback: () => void) => timers.push(callback),
+			},
 		});
 		const PluginClass = module.exports.default as new (
 			appInstance: typeof app
@@ -663,20 +751,13 @@ describe('Cursor History plugin lifecycle', () => {
 				goForward(): { filePath: string } | null;
 			};
 			onload(): void;
+			onunload(): void;
 		};
 		const plugin = new PluginClass(app);
 		plugin.onload();
 
 		return {
-			clickLink({
-				ch = 0,
-				className = 'cm-hmd-internal-link',
-				line = 0,
-			}: { ch?: number; className?: string; line?: number }) {
-				const target = new MockElement({ className, offset: line * 1000 + ch });
-				dispatchDomEvent('pointerdown', { target });
-				dispatchDomEvent('click', { target });
-			},
+			clickLink,
 			dispatchDomEvent,
 			dispatchKeydown({
 				ctrlKey = false,
@@ -747,16 +828,20 @@ describe('Cursor History plugin lifecycle', () => {
 				triggerWorkspaceEvent('file-open');
 			},
 			plugin,
-			runCommand(commandId: string) {
-				const command = commands.get(commandId);
-				assert.ok(command, `expected command ${commandId}`);
-				command.callback();
-				return settle();
+			async returnToFootnote({ reachableScroll }: { reachableScroll: number }) {
+				triggerLayoutReady();
+				activeView.scroll = 21;
+				clickLink({ className: 'footnote-link' });
+				scrollTo(185.025);
+				await runCommand('go-back');
+				runFrames(1);
+				activeView.reachableScroll = reachableScroll;
+				await runCommand('go-forward');
+				assert.equal(activeView.scroll, reachableScroll);
 			},
-			scrollTo(scroll: number) {
-				activeView.scroll = scroll;
-				dispatchDomEvent('scroll', { target: new MockElement({ className: 'preview', offset: 0 }) });
-			},
+			runCommand,
+			runFrames,
+			scrollTo,
 			switchToNewPane({
 				notify = true,
 				...options
@@ -768,10 +853,40 @@ describe('Cursor History plugin lifecycle', () => {
 			triggerPaneSwitch() {
 				triggerWorkspaceEvent('active-leaf-change');
 			},
-			triggerLayoutReady() {
-				for (const callback of layoutReadyCallbacks) callback();
-			},
+			triggerLayoutReady,
 		};
+
+		function clickLink({
+			ch = 0,
+			className = 'cm-hmd-internal-link',
+			line = 0,
+		}: { ch?: number; className?: string; line?: number }) {
+			const target = new MockElement({ className, offset: line * 1000 + ch });
+			dispatchDomEvent('pointerdown', { target });
+			dispatchDomEvent('click', { target });
+		}
+
+		function runCommand(commandId: string) {
+			const command = commands.get(commandId);
+			assert.ok(command, `expected command ${commandId}`);
+			command.callback();
+			return settle();
+		}
+
+		function runFrames(count: number) {
+			for (let frame = 0; frame < count; frame++) {
+				for (const callback of frames.splice(0)) callback();
+			}
+		}
+
+		function scrollTo(scroll: number) {
+			activeView.scroll = scroll;
+			dispatchDomEvent('scroll', { target: new MockElement({ className: 'preview', offset: 0 }) });
+		}
+
+		function triggerLayoutReady() {
+			for (const callback of layoutReadyCallbacks) callback();
+		}
 
 		function dispatchDomEvent(eventName: string, event: object = {}) {
 			for (const callback of domEventCallbacks.get(eventName) ?? []) callback(event);
