@@ -1,4 +1,4 @@
-import { MarkdownView, Platform, Plugin, TFile } from 'obsidian';
+import { MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
 import { keymap } from '@codemirror/view';
 import { EditorView, ViewUpdate } from '@codemirror/view';
 import { Extension } from '@codemirror/state';
@@ -237,27 +237,16 @@ export default class CursorHistoryPlugin extends Plugin {
 			const file = this.app.vault.getAbstractFileByPath(entry.filePath);
 			if (!(file instanceof TFile)) return;
 
-			const leaf = this.app.workspace.getLeaf(false);
-			await leaf.openFile(file);
+			const leaf = await this.openInLeaf(file);
+			this.currentState = entry;
 
 			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-			if (view) {
-				const editor = view.editor;
-				editor.setSelection(
-					{ line: entry.selection.startLine, ch: entry.selection.startCol },
-					{ line: entry.selection.endLine, ch: entry.selection.endCol }
-				);
-				editor.scrollIntoView(
-					{
-						from: { line: entry.selection.startLine, ch: entry.selection.startCol },
-						to: { line: entry.selection.endLine, ch: entry.selection.endCol },
-					},
-					true
-				);
-				editor.focus();
+			if (view?.leaf === leaf && view.file?.path === entry.filePath) {
+				restorePosition(view, entry);
+			} else {
+				// The user moved elsewhere while the note was opening
+				this.recordCurrentPosition();
 			}
-
-			this.currentState = entry;
 		} finally {
 			window.setTimeout(() => {
 				if (navigationSequence === this.navigationSequence) {
@@ -266,6 +255,24 @@ export default class CursorHistoryPlugin extends Plugin {
 			}, 100);
 		}
 	}
+
+	private async openInLeaf(file: TFile): Promise<WorkspaceLeaf> {
+		const activeView = this.app.workspace.getActiveViewOfType(MarkdownView);
+		if (activeView?.file?.path === file.path) return activeView.leaf;
+
+		const leaf = this.app.workspace.getLeaf(false);
+		await leaf.openFile(file);
+		return leaf;
+	}
+}
+
+function restorePosition(view: MarkdownView, { selection }: HistoryEntry): void {
+	const from = { line: selection.startLine, ch: selection.startCol };
+	const to = { line: selection.endLine, ch: selection.endCol };
+
+	view.editor.setSelection(from, to);
+	view.editor.scrollIntoView({ from, to }, true);
+	view.editor.focus();
 }
 
 function matchesHotkey(event: KeyboardEvent, hotkey: ObsidianHotkey): boolean {
