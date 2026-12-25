@@ -255,9 +255,204 @@ describe('Cursor History plugin lifecycle', () => {
 		assert.equal(otherPane.line, 0);
 	});
 
-	function createTestContext({ deferNavigation = false } = {}) {
+	it('returns to a link followed away from the cursor in the editor', async () => {
+		// Arrange
+		const { clickLink, getPane, openFile, runCommand, triggerLayoutReady } = createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+
+		// Act
+		clickLink({ line: 40, ch: 5 });
+		openFile('Projects/Aurora Launch.md');
+		await runCommand('go-back');
+
+		// Assert
+		assert.equal(pane.file.path, '00 Start Here.md');
+		assert.deepEqual([pane.line, pane.ch], [40, 5]);
+		await runCommand('go-back');
+		assert.equal(pane.line, 0);
+		await runCommand('go-forward');
+		await runCommand('go-forward');
+		assert.equal(pane.file.path, 'Projects/Aurora Launch.md');
+	});
+
+	it('returns to a link that jumps to a nearby heading in the same note', async () => {
+		// Arrange
+		const { clickLink, getPane, jumpToLine, runCommand, triggerLayoutReady } = createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+
+		// Act
+		clickLink({ line: 40, ch: 5 });
+		jumpToLine(45);
+		await runCommand('go-back');
+
+		// Assert
+		assert.deepEqual([pane.line, pane.ch], [40, 5]);
+		await runCommand('go-forward');
+		assert.equal(pane.line, 45);
+	});
+
+	it('returns to a link followed in a pane that was not active', async () => {
+		// Arrange
+		const { clickLink, openFile, runCommand, switchToNewPane, triggerLayoutReady, triggerPaneSwitch } =
+			createTestContext();
+		triggerLayoutReady();
+		const pane = switchToNewPane({ filePath: 'Reviews/Friday Review.md', line: 3, notify: false });
+
+		// Act
+		clickLink({ line: 40, ch: 5 });
+		triggerPaneSwitch();
+		openFile('Projects/Aurora Launch.md');
+		await runCommand('go-back');
+
+		// Assert
+		assert.equal(pane.file.path, 'Reviews/Friday Review.md');
+		assert.deepEqual([pane.line, pane.ch], [40, 5]);
+		await runCommand('go-back');
+		assert.equal(pane.line, 3);
+	});
+
+	it('restores the reading position after following a link to another note', async () => {
+		// Arrange
+		const { clickLink, getPane, openFile, runCommand, triggerLayoutReady } =
+			createTestContext({ mode: 'preview' });
+		const pane = getPane();
+		triggerLayoutReady();
+		pane.scroll = 21;
+
+		// Act
+		clickLink({ className: 'internal-link' });
+		openFile('Projects/Aurora Launch.md');
+		pane.scroll = 12;
+		await runCommand('go-back');
+
+		// Assert
+		assert.equal(pane.file.path, '00 Start Here.md');
+		assert.equal(pane.scroll, 21);
+		await runCommand('go-forward');
+		assert.equal(pane.file.path, 'Projects/Aurora Launch.md');
+		assert.equal(pane.scroll, 12);
+	});
+
+	for (const { className, target } of [
+		{ className: 'internal-link', target: 36 },
+		{ className: 'footnote-link', target: 185.025 },
+	]) {
+		it(`restores the reading position after following a same-note ${className}`, async () => {
+			// Arrange
+			const { clickLink, getPane, runCommand, scrollTo, triggerLayoutReady } =
+				createTestContext({ mode: 'preview' });
+			const pane = getPane();
+			triggerLayoutReady();
+			pane.scroll = 21;
+
+			// Act
+			clickLink({ className });
+			scrollTo(target);
+			await runCommand('go-back');
+
+			// Assert
+			assert.equal(pane.scroll, 21);
+			await runCommand('go-forward');
+			assert.equal(pane.scroll, target);
+		});
+	}
+
+	it('remembers a followed link when the trackpad still scrolls after the click', async () => {
+		// Arrange
+		const { clickLink, dispatchDomEvent, getPane, openFile, runCommand, triggerLayoutReady } =
+			createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+
+		// Act
+		clickLink({ line: 40, ch: 5 });
+		dispatchDomEvent('wheel');
+		openFile('Projects/Aurora Launch.md');
+		await runCommand('go-back');
+
+		// Assert
+		assert.deepEqual([pane.line, pane.ch], [40, 5]);
+	});
+
+	for (const input of ['keydown', 'pointerdown']) {
+		it(`forgets a link that did not navigate after the next ${input}`, async () => {
+			// Arrange
+			const { clickLink, dispatchDomEvent, getPane, openFile, runCommand, triggerLayoutReady } =
+				createTestContext();
+			const pane = getPane();
+			triggerLayoutReady();
+
+			// Act
+			clickLink({ line: 40, ch: 5 });
+			dispatchDomEvent(input);
+			openFile('Projects/Aurora Launch.md');
+			await runCommand('go-back');
+
+			// Assert
+			assert.equal(pane.file.path, '00 Start Here.md');
+			assert.equal(pane.line, 0);
+		});
+	}
+
+	for (const { description, className } of [
+		{ description: 'clicking plain text', className: 'paragraph' },
+		{ description: 'clicking a link that did not navigate', className: 'internal-link' },
+	]) {
+		it(`keeps forward history after ${description} and scrolling in Reading view`, async () => {
+			// Arrange
+			const {
+				clickLink,
+				dispatchDomEvent,
+				finishCooldown,
+				getPane,
+				openFile,
+				runCommand,
+				scrollTo,
+				triggerLayoutReady,
+			} = createTestContext({ mode: 'preview' });
+			const pane = getPane();
+			triggerLayoutReady();
+			openFile('Projects/Aurora Launch.md');
+			await runCommand('go-back');
+			finishCooldown();
+
+			// Act
+			clickLink({ className });
+			dispatchDomEvent('wheel');
+			scrollTo(60);
+			await runCommand('go-forward');
+
+			// Assert
+			assert.equal(pane.file.path, 'Projects/Aurora Launch.md');
+		});
+	}
+
+	it('keeps forward history after switching between editing and Reading view', async () => {
+		// Arrange
+		const { getPane, moveCursor, openFile, runCommand, triggerLayoutReady } = createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+		moveCursor(80);
+		openFile('Projects/Aurora Launch.md');
+		await runCommand('go-back');
+
+		// Act
+		pane.mode = 'preview';
+		pane.scroll = 40;
+		await runCommand('go-forward');
+
+		// Assert
+		assert.equal(pane.file.path, 'Projects/Aurora Launch.md');
+	});
+
+	function createTestContext({
+		deferNavigation = false,
+		mode = 'source',
+	}: { deferNavigation?: boolean; mode?: 'preview' | 'source' } = {}) {
 		const eventCallbacks = new Map<string, Array<() => void>>();
-		const domEventCallbacks = new Map<string, Array<(event: KeyboardEvent) => void>>();
+		const domEventCallbacks = new Map<string, Array<(event: object) => void>>();
 		const layoutReadyCallbacks: Array<() => void> = [];
 		const updateListeners: Array<(update: object) => void> = [];
 		const commands = new Map<string, { callback: () => void }>();
@@ -266,6 +461,8 @@ describe('Cursor History plugin lifecycle', () => {
 			resolve: () => void;
 		}> = [];
 		const openedFilePaths: string[] = [];
+		const panes: MockMarkdownView[] = [];
+		const timers: Array<() => void> = [];
 
 		class MockTFile {
 			path: string;
@@ -278,6 +475,9 @@ describe('Cursor History plugin lifecycle', () => {
 		class MockMarkdownView {
 			file: MockTFile;
 			line: number;
+			ch = 0;
+			mode = mode;
+			scroll = 0;
 			focused = true;
 			focusCount = 0;
 			scrollCount = 0;
@@ -286,15 +486,24 @@ describe('Cursor History plugin lifecycle', () => {
 					this.focused = true;
 					this.focusCount++;
 				},
-				getCursor: () => ({ line: this.line, ch: 0 }),
+				getCursor: () => ({ line: this.line, ch: this.ch }),
+				offsetToPos: (offset: number) => ({
+					line: Math.floor(offset / 1000),
+					ch: offset % 1000,
+				}),
 				scrollIntoView: () => {
 					this.scrollCount++;
 				},
-				setSelection: (from: { line: number }) => {
+				setSelection: (from: { line: number; ch: number }) => {
 					this.line = from.line;
+					this.ch = from.ch;
 				},
 			};
+			previewMode = { getScroll: () => this.scroll };
+			containerEl = { contains: (element: MockElement) => element.pane === this };
+			contentEl = this.containerEl;
 			leaf = {
+				view: this,
 				openFile: async (file: MockTFile) => {
 					openedFilePaths.push(file.path);
 					if (deferNavigation) {
@@ -310,6 +519,30 @@ describe('Cursor History plugin lifecycle', () => {
 			constructor({ filePath, line = 0 }: { filePath: string; line?: number }) {
 				this.file = new MockTFile(filePath);
 				this.line = line;
+				panes.push(this);
+			}
+
+			getMode() {
+				return this.mode;
+			}
+
+			setEphemeralState({ scroll }: { scroll: number }) {
+				this.scroll = scroll;
+			}
+		}
+
+		class MockElement {
+			pane = activeView;
+			className: string;
+			offset: number;
+
+			constructor({ className, offset }: { className: string; offset: number }) {
+				this.className = className;
+				this.offset = offset;
+			}
+
+			closest(selector: string) {
+				return selector.split(', ').includes(`.${this.className}`) ? this : null;
 			}
 		}
 
@@ -329,7 +562,7 @@ describe('Cursor History plugin lifecycle', () => {
 			registerDomEvent(
 				_target: Window,
 				eventName: string,
-				callback: (event: KeyboardEvent) => void
+				callback: (event: object) => void
 			) {
 				const callbacks = domEventCallbacks.get(eventName) ?? [];
 				callbacks.push(callback);
@@ -350,6 +583,9 @@ describe('Cursor History plugin lifecycle', () => {
 			},
 			getLeaf() {
 				return activeView.leaf;
+			},
+			iterateAllLeaves(callback: (leaf: object) => void) {
+				for (const pane of panes) callback(pane.leaf);
 			},
 			on(eventName: string, callback: () => void) {
 				const callbacks = eventCallbacks.get(eventName) ?? [];
@@ -402,14 +638,21 @@ describe('Cursor History plugin lifecycle', () => {
 				if (moduleName === '@codemirror/state') return codeMirrorState;
 				if (moduleName === '@codemirror/view') {
 					return {
-						EditorView: { updateListener: { of: (listener: unknown) => listener } },
+						EditorView: {
+							findFromDOM: (contentEl: object) => ({
+								contentDOM: contentEl,
+								posAtDOM: (element: MockElement) => element.offset,
+							}),
+							updateListener: { of: (listener: unknown) => listener },
+						},
 						keymap: { of: () => [] },
 					};
 				}
 				throw new Error(`Unexpected runtime import: ${moduleName}`);
 			},
 			setTimeout,
-			window: { setTimeout },
+			document: {},
+			window: { setTimeout: (callback: () => void) => timers.push(callback) },
 		});
 		const PluginClass = module.exports.default as new (
 			appInstance: typeof app
@@ -425,6 +668,16 @@ describe('Cursor History plugin lifecycle', () => {
 		plugin.onload();
 
 		return {
+			clickLink({
+				ch = 0,
+				className = 'cm-hmd-internal-link',
+				line = 0,
+			}: { ch?: number; className?: string; line?: number }) {
+				const target = new MockElement({ className, offset: line * 1000 + ch });
+				dispatchDomEvent('pointerdown', { target });
+				dispatchDomEvent('click', { target });
+			},
+			dispatchDomEvent,
 			dispatchKeydown({
 				ctrlKey = false,
 				key,
@@ -455,10 +708,11 @@ describe('Cursor History plugin lifecycle', () => {
 						immediatePropagationStopped = true;
 					},
 				} as KeyboardEvent;
-				for (const callback of domEventCallbacks.get('keydown') ?? []) {
-					callback(event);
-				}
+				dispatchDomEvent('keydown', event);
 				return { defaultPrevented, immediatePropagationStopped };
+			},
+			finishCooldown() {
+				for (const callback of timers.splice(0)) callback();
 			},
 			async finishNextNavigation() {
 				const pending = pendingNavigations.shift();
@@ -481,15 +735,11 @@ describe('Cursor History plugin lifecycle', () => {
 			isEditorFocused() {
 				return activeView.focused;
 			},
+			jumpToLine(line: number) {
+				selectLine({ line });
+			},
 			moveCursor(line: number) {
-				activeView.line = line;
-				const transaction = codeMirrorState.EditorState.create().update({
-					selection: { anchor: 0 },
-					userEvent: 'select.pointer',
-				});
-				for (const listener of updateListeners) {
-					listener({ selectionSet: true, transactions: [transaction] });
-				}
+				selectLine({ line, userEvent: 'select.pointer' });
 			},
 			openFile(filePath: string) {
 				activeView.line += 20;
@@ -503,15 +753,41 @@ describe('Cursor History plugin lifecycle', () => {
 				command.callback();
 				return settle();
 			},
-			switchToNewPane(options: { filePath: string; line: number }) {
+			scrollTo(scroll: number) {
+				activeView.scroll = scroll;
+				dispatchDomEvent('scroll', { target: new MockElement({ className: 'preview', offset: 0 }) });
+			},
+			switchToNewPane({
+				notify = true,
+				...options
+			}: { filePath: string; line: number; notify?: boolean }) {
 				activeView = new MockMarkdownView(options);
-				triggerWorkspaceEvent('active-leaf-change');
+				if (notify) triggerWorkspaceEvent('active-leaf-change');
 				return activeView;
+			},
+			triggerPaneSwitch() {
+				triggerWorkspaceEvent('active-leaf-change');
 			},
 			triggerLayoutReady() {
 				for (const callback of layoutReadyCallbacks) callback();
 			},
 		};
+
+		function dispatchDomEvent(eventName: string, event: object = {}) {
+			for (const callback of domEventCallbacks.get(eventName) ?? []) callback(event);
+		}
+
+		function selectLine({ line, userEvent }: { line: number; userEvent?: string }) {
+			activeView.line = line;
+			activeView.ch = 0;
+			const transaction = codeMirrorState.EditorState.create().update({
+				selection: { anchor: 0 },
+				userEvent,
+			});
+			for (const listener of updateListeners) {
+				listener({ selectionSet: true, transactions: [transaction] });
+			}
+		}
 
 		function triggerWorkspaceEvent(eventName: string) {
 			for (const callback of eventCallbacks.get(eventName) ?? []) callback();
