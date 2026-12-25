@@ -33,6 +33,7 @@ The demo moves through several saved positions inside long notes, then crosses b
 - Creates a new stop when you change files
 - Returns to the internal link you followed, even when the cursor was somewhere else
 - Returns to your reading position after you follow a link or footnote in Reading view
+- Lists the positions from this session, with the text of each line, and jumps to the one you choose
 - Keeps up to 200 positions for the current Obsidian session
 
 Going back and then navigating somewhere new clears the forward history, matching browser behavior.
@@ -43,8 +44,11 @@ Going back and then navigating somewhere new clears the forward history, matchin
 | --- | --- |
 | Go back | `Ctrl` + `Cmd` + `Left` |
 | Go forward | `Ctrl` + `Cmd` + `Right` |
+| Show history | Not set |
 
-Change either binding in **Settings > Hotkeys** by searching for “Cursor History.”
+Run **Cursor History: Show history** from the command palette to search your positions. The history stays in memory and is never written to disk.
+
+Change any binding in **Settings > Hotkeys** by searching for “Cursor History.”
 
 ## Install
 
