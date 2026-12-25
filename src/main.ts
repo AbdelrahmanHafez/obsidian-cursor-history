@@ -24,6 +24,9 @@ const DEFAULT_HOTKEYS: Record<string, ObsidianHotkey[]> = {
 
 const LINK_SELECTOR = '.internal-link, .footnote-link, .cm-hmd-internal-link, .cm-link, .cm-footref';
 
+// About half a second at 60 Hz
+const MAX_SCROLL_CORRECTION_FRAMES = 30;
+
 type NavigationDirection = 'back' | 'forward';
 
 interface ClickedLink {
@@ -38,6 +41,7 @@ export default class CursorHistoryPlugin extends Plugin {
 	private navStack = new NavigationStack();
 	private currentState: HistoryEntry | null = null;
 	private clickedLink: ClickedLink | null = null;
+	private scrollCorrection: symbol | null = null;
 	private isNavigating = false;
 	private hotkeyExtension: Extension[] = [];
 	private navigationQueue: NavigationDirection[] = [];
@@ -113,13 +117,20 @@ export default class CursorHistoryPlugin extends Plugin {
 		);
 	}
 
+	onunload() {
+		this.scrollCorrection = null;
+	}
+
 	// A click only marks a possible origin. It enters the history when the link navigates.
 	private trackClickedLinks(): void {
 		for (const eventName of ['pointerdown', 'keydown'] as const) {
 			this.registerDomEvent(
 				document,
 				eventName,
-				() => { this.clickedLink = null; },
+				() => {
+					this.clickedLink = null;
+					this.scrollCorrection = null;
+				},
 				{ capture: true }
 			);
 		}
@@ -127,7 +138,10 @@ export default class CursorHistoryPlugin extends Plugin {
 		this.registerDomEvent(
 			document,
 			'wheel',
-			() => { if (this.clickedLink) this.clickedLink.userScrolled = true; },
+			() => {
+				if (this.clickedLink) this.clickedLink.userScrolled = true;
+				this.scrollCorrection = null;
+			},
 			{ capture: true, passive: true }
 		);
 
@@ -316,7 +330,11 @@ export default class CursorHistoryPlugin extends Plugin {
 
 			const view = this.app.workspace.getActiveViewOfType(MarkdownView);
 			if (view?.leaf === leaf && view.file?.path === entry.filePath) {
-				restorePosition(view, entry);
+				if (view.getMode() === 'preview') {
+					this.restoreReadingPosition(view, entry);
+				} else {
+					restoreSelection(view, entry);
+				}
 			} else {
 				// The user moved elsewhere while the note was opening
 				this.recordCurrentPosition();
@@ -328,6 +346,29 @@ export default class CursorHistoryPlugin extends Plugin {
 				}
 			}, 100);
 		}
+	}
+
+	private restoreReadingPosition(view: MarkdownView, entry: HistoryEntry): void {
+		const scroll = entry.scroll ?? entry.selection.startLine;
+		// Unlike previewMode.applyScroll, this waits until the note is rendered
+		view.setEphemeralState({ scroll, focus: true });
+
+		// Obsidian estimates the height of sections it has not shown yet, so the first
+		// scroll can land short. Apply it again until the layout settles.
+		const correction = Symbol('scroll correction');
+		this.scrollCorrection = correction;
+
+		const correctScroll = (framesLeft: number) => {
+			if (this.scrollCorrection !== correction) return;
+			const isStillReading = this.app.workspace.getActiveViewOfType(MarkdownView) === view
+				&& view.file?.path === entry.filePath
+				&& view.getMode() === 'preview';
+			if (!isStillReading || view.previewMode.getScroll() === scroll) return;
+
+			view.previewMode.applyScroll(scroll);
+			if (framesLeft > 1) window.requestAnimationFrame(() => correctScroll(framesLeft - 1));
+		};
+		window.requestAnimationFrame(() => correctScroll(MAX_SCROLL_CORRECTION_FRAMES));
 	}
 
 	private async openInLeaf(file: TFile): Promise<WorkspaceLeaf> {
@@ -378,13 +419,7 @@ function createEntry(file: TFile, from: EditorPosition, to = from): HistoryEntry
 	};
 }
 
-function restorePosition(view: MarkdownView, { selection, scroll }: HistoryEntry): void {
-	if (view.getMode() === 'preview') {
-		// Unlike previewMode.applyScroll, this waits until the note is rendered
-		view.setEphemeralState({ scroll: scroll ?? selection.startLine, focus: true });
-		return;
-	}
-
+function restoreSelection(view: MarkdownView, { selection }: HistoryEntry): void {
 	const from = { line: selection.startLine, ch: selection.startCol };
 	const to = { line: selection.endLine, ch: selection.endCol };
 
