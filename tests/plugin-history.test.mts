@@ -1,4 +1,5 @@
 import * as assert from 'node:assert/strict';
+import * as codeMirrorState from '@codemirror/state';
 import { buildSync } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import { describe, it } from 'node:test';
@@ -192,17 +193,79 @@ describe('Cursor History plugin lifecycle', () => {
 		assert.equal(isEditorFocused(), true);
 	});
 
+	it('moves within the current note without reopening it', async () => {
+		// Arrange
+		const { getOpenedFilePaths, getPane, moveCursor, runCommand, triggerLayoutReady } =
+			createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+		moveCursor(40);
+
+		// Act
+		await runCommand('go-back');
+		const lineAfterBack = pane.line;
+		await runCommand('go-forward');
+
+		// Assert
+		assert.equal(lineAfterBack, 0);
+		assert.equal(pane.line, 40);
+		assert.deepEqual(getOpenedFilePaths(), []);
+	});
+
+	for (const { description, otherPaneFile } of [
+		{ description: 'another note', otherPaneFile: 'Reviews/Friday Review.md' },
+		{ description: 'the same note', otherPaneFile: '00 Start Here.md' },
+	]) {
+		it(`leaves a pane with ${description} alone when the user switches to it during navigation`, async () => {
+			// Arrange
+			const { finishNextNavigation, getPane, openFile, runCommand, switchToNewPane, triggerLayoutReady } =
+				createTestContext({ deferNavigation: true });
+			triggerLayoutReady();
+			openFile('Projects/Aurora Launch.md');
+			await runCommand('go-back');
+
+			// Act
+			const otherPane = switchToNewPane({ filePath: otherPaneFile, line: 90 });
+			await finishNextNavigation();
+
+			// Assert
+			assert.equal(getPane(), otherPane);
+			assert.equal(otherPane.file.path, otherPaneFile);
+			assert.equal(otherPane.line, 90);
+			assert.equal(otherPane.focusCount, 0);
+			assert.equal(otherPane.scrollCount, 0);
+		});
+	}
+
+	it('goes back to the interrupted destination after the user switches panes', async () => {
+		// Arrange
+		const { finishNextNavigation, openFile, runCommand, switchToNewPane, triggerLayoutReady } =
+			createTestContext({ deferNavigation: true });
+		triggerLayoutReady();
+		openFile('Projects/Aurora Launch.md');
+		await runCommand('go-back');
+		const otherPane = switchToNewPane({ filePath: '00 Start Here.md', line: 90 });
+		await finishNextNavigation();
+
+		// Act
+		await runCommand('go-back');
+
+		// Assert
+		assert.equal(otherPane.file.path, '00 Start Here.md');
+		assert.equal(otherPane.line, 0);
+	});
+
 	function createTestContext({ deferNavigation = false } = {}) {
 		const eventCallbacks = new Map<string, Array<() => void>>();
 		const domEventCallbacks = new Map<string, Array<(event: KeyboardEvent) => void>>();
 		const layoutReadyCallbacks: Array<() => void> = [];
+		const updateListeners: Array<(update: object) => void> = [];
 		const commands = new Map<string, { callback: () => void }>();
 		const pendingNavigations: Array<{
 			file: MockTFile;
 			resolve: () => void;
 		}> = [];
-		let activeLine = 0;
-		let editorFocused = true;
+		const openedFilePaths: string[] = [];
 
 		class MockTFile {
 			path: string;
@@ -212,7 +275,43 @@ describe('Cursor History plugin lifecycle', () => {
 			}
 		}
 
-		class MockMarkdownView {}
+		class MockMarkdownView {
+			file: MockTFile;
+			line: number;
+			focused = true;
+			focusCount = 0;
+			scrollCount = 0;
+			editor = {
+				focus: () => {
+					this.focused = true;
+					this.focusCount++;
+				},
+				getCursor: () => ({ line: this.line, ch: 0 }),
+				scrollIntoView: () => {
+					this.scrollCount++;
+				},
+				setSelection: (from: { line: number }) => {
+					this.line = from.line;
+				},
+			};
+			leaf = {
+				openFile: async (file: MockTFile) => {
+					openedFilePaths.push(file.path);
+					if (deferNavigation) {
+						await new Promise<void>((resolve) => {
+							pendingNavigations.push({ file, resolve });
+						});
+					}
+					this.file = file;
+					this.focused = false;
+				},
+			};
+
+			constructor({ filePath, line = 0 }: { filePath: string; line?: number }) {
+				this.file = new MockTFile(filePath);
+				this.line = line;
+			}
+		}
 
 		class MockPlugin {
 			app: typeof app;
@@ -237,41 +336,20 @@ describe('Cursor History plugin lifecycle', () => {
 				domEventCallbacks.set(eventName, callbacks);
 			}
 
-			registerEditorExtension() {}
+			registerEditorExtension(extension: unknown) {
+				if (typeof extension === 'function') {
+					updateListeners.push(extension as (update: object) => void);
+				}
+			}
 		}
 
-		const editor = {
-			focus() {
-				editorFocused = true;
-			},
-			getCursor() {
-				return { line: activeLine, ch: 0 };
-			},
-			scrollIntoView() {},
-			setSelection(from: { line: number }) {
-				activeLine = from.line;
-			},
-		};
-		const activeView = {
-			editor,
-			file: new MockTFile('00 Start Here.md'),
-		};
+		let activeView = new MockMarkdownView({ filePath: '00 Start Here.md' });
 		const workspace = {
 			getActiveViewOfType() {
 				return activeView;
 			},
 			getLeaf() {
-				return {
-					async openFile(file: MockTFile) {
-						if (deferNavigation) {
-							await new Promise<void>((resolve) => {
-								pendingNavigations.push({ file, resolve });
-							});
-						}
-						activeView.file = file;
-						editorFocused = false;
-					},
-				};
+				return activeView.leaf;
 			},
 			on(eventName: string, callback: () => void) {
 				const callbacks = eventCallbacks.get(eventName) ?? [];
@@ -300,7 +378,7 @@ describe('Cursor History plugin lifecycle', () => {
 		const bundle = buildSync({
 			bundle: true,
 			entryPoints: [fileURLToPath(new URL('../src/main.ts', import.meta.url))],
-			external: ['obsidian'],
+			external: ['obsidian', '@codemirror/state', '@codemirror/view'],
 			format: 'cjs',
 			platform: 'node',
 			target: 'node22',
@@ -319,6 +397,13 @@ describe('Cursor History plugin lifecycle', () => {
 						Platform: { isMacOS: true },
 						Plugin: MockPlugin,
 						TFile: MockTFile,
+					};
+				}
+				if (moduleName === '@codemirror/state') return codeMirrorState;
+				if (moduleName === '@codemirror/view') {
+					return {
+						EditorView: { updateListener: { of: (listener: unknown) => listener } },
+						keymap: { of: () => [] },
 					};
 				}
 				throw new Error(`Unexpected runtime import: ${moduleName}`);
@@ -379,7 +464,7 @@ describe('Cursor History plugin lifecycle', () => {
 				const pending = pendingNavigations.shift();
 				assert.ok(pending, 'expected a pending navigation');
 				pending.resolve();
-				await new Promise<void>((resolve) => setTimeout(resolve, 0));
+				await settle();
 			},
 			getActiveFilePath() {
 				return activeView.file.path;
@@ -387,23 +472,53 @@ describe('Cursor History plugin lifecycle', () => {
 			getPendingNavigationCount() {
 				return pendingNavigations.length;
 			},
+			getOpenedFilePaths() {
+				return openedFilePaths;
+			},
+			getPane() {
+				return activeView;
+			},
 			isEditorFocused() {
-				return editorFocused;
+				return activeView.focused;
+			},
+			moveCursor(line: number) {
+				activeView.line = line;
+				const transaction = codeMirrorState.EditorState.create().update({
+					selection: { anchor: 0 },
+					userEvent: 'select.pointer',
+				});
+				for (const listener of updateListeners) {
+					listener({ selectionSet: true, transactions: [transaction] });
+				}
 			},
 			openFile(filePath: string) {
-				activeLine += 20;
+				activeView.line += 20;
 				activeView.file = new MockTFile(filePath);
-				for (const callback of eventCallbacks.get('file-open') ?? []) callback();
+				triggerWorkspaceEvent('file-open');
 			},
 			plugin,
 			runCommand(commandId: string) {
 				const command = commands.get(commandId);
 				assert.ok(command, `expected command ${commandId}`);
 				command.callback();
+				return settle();
+			},
+			switchToNewPane(options: { filePath: string; line: number }) {
+				activeView = new MockMarkdownView(options);
+				triggerWorkspaceEvent('active-leaf-change');
+				return activeView;
 			},
 			triggerLayoutReady() {
 				for (const callback of layoutReadyCallbacks) callback();
 			},
 		};
+
+		function triggerWorkspaceEvent(eventName: string) {
+			for (const callback of eventCallbacks.get(eventName) ?? []) callback();
+		}
+
+		function settle() {
+			return new Promise<void>((resolve) => setTimeout(resolve, 0));
+		}
 	}
 });
