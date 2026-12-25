@@ -523,10 +523,121 @@ describe('Cursor History plugin lifecycle', () => {
 		assert.equal(pane.file.path, 'Projects/Aurora Launch.md');
 	});
 
+	it('lists every remembered position with its line, latest first', async () => {
+		// Arrange
+		const { getPickerItems, moveCursor, openFile, runCommand, triggerLayoutReady } =
+			createTestContext({
+				notes: {
+					'00 Start Here.md': ['# Welcome', ...Array(39).fill(''), '  - Read the launch plan'],
+					'Projects/Aurora Launch.md': ['# Aurora'],
+				},
+			});
+		triggerLayoutReady();
+		moveCursor(40);
+		openFile('Projects/Aurora Launch.md');
+		openFile('00 Start Here.md');
+		moveCursor(0);
+
+		// Act
+		await runCommand('show-history');
+
+		// Assert
+		assert.deepEqual(getPickerItems(), [
+			'00 Start Here.md:1 | # Welcome',
+			'00 Start Here.md:81',
+			'Projects/Aurora Launch.md:61',
+			'00 Start Here.md:41 | - Read the launch plan',
+			'00 Start Here.md:1 | # Welcome',
+		]);
+	});
+
+	it('jumps to the chosen visit and keeps the history around it', async () => {
+		// Arrange
+		const { choosePickerItem, getPane, moveCursor, openFile, runCommand, selectText, triggerLayoutReady } =
+			createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+		selectText({ line: 40, from: 3, to: 9 });
+		openFile('Projects/Aurora Launch.md');
+		openFile('00 Start Here.md');
+		moveCursor(40);
+
+		// Act
+		await runCommand('show-history');
+		await choosePickerItem(3);
+
+		// Assert
+		assert.equal(pane.file.path, '00 Start Here.md');
+		assert.deepEqual([pane.line, pane.ch, pane.endCh], [40, 3, 9]);
+		await runCommand('go-back');
+		assert.equal(pane.line, 0);
+		await runCommand('go-forward');
+		await runCommand('go-forward');
+		assert.equal(pane.file.path, 'Projects/Aurora Launch.md');
+	});
+
+	it('leaves deleted notes out of the picker', async () => {
+		// Arrange
+		const { deleteFile, getPickerItems, openFile, runCommand, triggerLayoutReady } =
+			createTestContext();
+		triggerLayoutReady();
+		openFile('Projects/Aurora Launch.md');
+		openFile('Reviews/Friday Review.md');
+		deleteFile('Projects/Aurora Launch.md');
+
+		// Act
+		await runCommand('show-history');
+
+		// Assert
+		assert.deepEqual(getPickerItems(), ['Reviews/Friday Review.md:41', '00 Start Here.md:1']);
+	});
+
+	it('leaves notes that cannot be read out of the picker', async () => {
+		// Arrange
+		const { getPickerItems, makeUnreadable, openFile, runCommand, triggerLayoutReady } =
+			createTestContext();
+		triggerLayoutReady();
+		openFile('Projects/Aurora Launch.md');
+		makeUnreadable('00 Start Here.md');
+
+		// Act
+		await runCommand('show-history');
+
+		// Assert
+		assert.deepEqual(getPickerItems(), ['Projects/Aurora Launch.md:21']);
+	});
+
+	it('stays in place when the chosen note was deleted while the picker was open', async () => {
+		// Arrange
+		const { choosePickerItem, deleteFile, getNotices, getPane, openFile, runCommand, triggerLayoutReady } =
+			createTestContext();
+		const pane = getPane();
+		triggerLayoutReady();
+		openFile('Projects/Aurora Launch.md');
+		openFile('Reviews/Friday Review.md');
+		openFile('Research/Interview Notes.md');
+		await runCommand('show-history');
+		deleteFile('Projects/Aurora Launch.md');
+
+		// Act
+		await choosePickerItem(2);
+
+		// Assert
+		assert.equal(pane.file.path, 'Research/Interview Notes.md');
+		assert.deepEqual(getNotices(), ['This note no longer exists.']);
+		await runCommand('go-back');
+		assert.equal(pane.file.path, 'Reviews/Friday Review.md');
+	});
+
 	function createTestContext({
 		deferNavigation = false,
 		mode = 'source',
-	}: { deferNavigation?: boolean; mode?: 'preview' | 'source' } = {}) {
+		notes = {},
+	}: {
+		deferNavigation?: boolean;
+		mode?: 'preview' | 'source';
+		notes?: Record<string, string[]>;
+	} = {}) {
 		const eventCallbacks = new Map<string, Array<() => void>>();
 		const domEventCallbacks = new Map<string, Array<(event: object) => void>>();
 		const layoutReadyCallbacks: Array<() => void> = [];
@@ -536,10 +647,14 @@ describe('Cursor History plugin lifecycle', () => {
 			file: MockTFile;
 			resolve: () => void;
 		}> = [];
+		const deletedFilePaths = new Set<string>();
+		const notices: string[] = [];
 		const openedFilePaths: string[] = [];
+		const unreadableFilePaths = new Set<string>();
 		const panes: MockMarkdownView[] = [];
 		const timers: Array<() => void> = [];
 		const frames: Array<() => void> = [];
+		let picker: MockFuzzySuggestModal | null = null;
 
 		class MockTFile {
 			path: string;
@@ -553,6 +668,7 @@ describe('Cursor History plugin lifecycle', () => {
 			file: MockTFile;
 			line: number;
 			ch = 0;
+			endCh = 0;
 			mode = mode;
 			scroll = 0;
 			reachableScroll = Infinity;
@@ -564,7 +680,10 @@ describe('Cursor History plugin lifecycle', () => {
 					this.focused = true;
 					this.focusCount++;
 				},
-				getCursor: () => ({ line: this.line, ch: this.ch }),
+				getCursor: (side: 'from' | 'to') => ({
+					line: this.line,
+					ch: side === 'from' ? this.ch : this.endCh,
+				}),
 				offsetToPos: (offset: number) => ({
 					line: Math.floor(offset / 1000),
 					ch: offset % 1000,
@@ -572,9 +691,10 @@ describe('Cursor History plugin lifecycle', () => {
 				scrollIntoView: () => {
 					this.scrollCount++;
 				},
-				setSelection: (from: { line: number; ch: number }) => {
+				setSelection: (from: { line: number; ch: number }, to: { ch: number }) => {
 					this.line = from.line;
 					this.ch = from.ch;
+					this.endCh = to.ch;
 				},
 			};
 			previewMode = {
@@ -626,6 +746,24 @@ describe('Cursor History plugin lifecycle', () => {
 
 			closest(selector: string) {
 				return selector.split(', ').includes(`.${this.className}`) ? this : null;
+			}
+		}
+
+		class MockFuzzySuggestModal {
+			declare getItems: () => unknown[];
+			declare getItemText: (item: unknown) => string;
+			declare onChooseItem: (item: unknown) => void;
+
+			open() {
+				picker = this;
+			}
+
+			setPlaceholder() {}
+		}
+
+		class MockNotice {
+			constructor(message: string) {
+				notices.push(message);
 			}
 		}
 
@@ -690,8 +828,12 @@ describe('Cursor History plugin lifecycle', () => {
 				},
 			},
 			vault: {
+				async cachedRead(file: MockTFile) {
+					if (unreadableFilePaths.has(file.path)) throw new Error('ENOENT');
+					return (notes[file.path] ?? []).join('\n');
+				},
 				getAbstractFileByPath(filePath: string) {
-					return new MockTFile(filePath);
+					return deletedFilePaths.has(filePath) ? null : new MockTFile(filePath);
 				},
 			},
 			workspace,
@@ -714,7 +856,9 @@ describe('Cursor History plugin lifecycle', () => {
 			require(moduleName: string) {
 				if (moduleName === 'obsidian') {
 					return {
+						FuzzySuggestModal: MockFuzzySuggestModal,
 						MarkdownView: MockMarkdownView,
+						Notice: MockNotice,
 						Platform: { isMacOS: true },
 						Plugin: MockPlugin,
 						TFile: MockTFile,
@@ -757,7 +901,15 @@ describe('Cursor History plugin lifecycle', () => {
 		plugin.onload();
 
 		return {
+			choosePickerItem(index: number) {
+				assert.ok(picker, 'expected an open history picker');
+				picker.onChooseItem(picker.getItems()[index]);
+				return settle();
+			},
 			clickLink,
+			deleteFile(filePath: string) {
+				deletedFilePaths.add(filePath);
+			},
 			dispatchDomEvent,
 			dispatchKeydown({
 				ctrlKey = false,
@@ -807,6 +959,14 @@ describe('Cursor History plugin lifecycle', () => {
 			getPendingNavigationCount() {
 				return pendingNavigations.length;
 			},
+			getPickerItems() {
+				const openPicker = picker;
+				assert.ok(openPicker, 'expected an open history picker');
+				return Array.from(openPicker.getItems(), (item) => openPicker.getItemText(item));
+			},
+			getNotices() {
+				return notices;
+			},
 			getOpenedFilePaths() {
 				return openedFilePaths;
 			},
@@ -815,6 +975,9 @@ describe('Cursor History plugin lifecycle', () => {
 			},
 			isEditorFocused() {
 				return activeView.focused;
+			},
+			makeUnreadable(filePath: string) {
+				unreadableFilePaths.add(filePath);
 			},
 			jumpToLine(line: number) {
 				selectLine({ line });
@@ -841,6 +1004,9 @@ describe('Cursor History plugin lifecycle', () => {
 			},
 			runCommand,
 			runFrames,
+			selectText({ line, from, to }: { line: number; from: number; to: number }) {
+				selectLine({ line, ch: from, endCh: to, userEvent: 'select.pointer' });
+			},
 			scrollTo,
 			switchToNewPane({
 				notify = true,
@@ -892,9 +1058,15 @@ describe('Cursor History plugin lifecycle', () => {
 			for (const callback of domEventCallbacks.get(eventName) ?? []) callback(event);
 		}
 
-		function selectLine({ line, userEvent }: { line: number; userEvent?: string }) {
+		function selectLine({
+			ch = 0,
+			endCh = ch,
+			line,
+			userEvent,
+		}: { ch?: number; endCh?: number; line: number; userEvent?: string }) {
 			activeView.line = line;
-			activeView.ch = 0;
+			activeView.ch = ch;
+			activeView.endCh = endCh;
 			const transaction = codeMirrorState.EditorState.create().update({
 				selection: { anchor: 0 },
 				userEvent,
