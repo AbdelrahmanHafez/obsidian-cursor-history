@@ -1,8 +1,9 @@
-import { EditorPosition, MarkdownView, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
+import { EditorPosition, MarkdownView, Notice, Platform, Plugin, TFile, WorkspaceLeaf } from 'obsidian';
 import { keymap } from '@codemirror/view';
 import { EditorView, ViewUpdate } from '@codemirror/view';
 import { Extension } from '@codemirror/state';
 import { NavigationStack, HistoryEntry } from './navigation-stack';
+import { HistoryPicker, HistoryPickerItem } from './history-picker';
 import { shouldCreateNewEntry } from './selection-state';
 import { ObsidianHotkey, resolveHotkeys } from './hotkeys';
 import { isJumpTransaction, isOrdinaryTransaction } from './selection-events';
@@ -44,7 +45,7 @@ export default class CursorHistoryPlugin extends Plugin {
 	private scrollCorrection: symbol | null = null;
 	private isNavigating = false;
 	private hotkeyExtension: Extension[] = [];
-	private navigationQueue: NavigationDirection[] = [];
+	private navigationQueue: Array<NavigationDirection | HistoryEntry> = [];
 	private isProcessingNavigation = false;
 	private navigationSequence = 0;
 	private backHotkeys = DEFAULT_HOTKEYS['cursor-history:go-back'];
@@ -61,6 +62,12 @@ export default class CursorHistoryPlugin extends Plugin {
 			id: 'go-forward',
 			name: 'Go forward',
 			callback: () => this.queueNavigation('forward'),
+		});
+
+		this.addCommand({
+			id: 'show-history',
+			name: 'Show history',
+			callback: () => this.showHistory(),
 		});
 
 		this.registerDomEvent(
@@ -232,8 +239,40 @@ export default class CursorHistoryPlugin extends Plugin {
 		this.queueNavigation(direction);
 	}
 
-	private queueNavigation(direction: NavigationDirection): void {
-		this.navigationQueue.push(direction);
+	private async showHistory(): Promise<void> {
+		this.recordPositionBeforeLeaving();
+		const items = await this.getPickerItems();
+		new HistoryPicker(this.app, items, (entry) => this.queueNavigation(entry)).open();
+	}
+
+	private async getPickerItems(): Promise<HistoryPickerItem[]> {
+		const entries = [...this.navStack.getEntries()].reverse();
+		const filePaths = [...new Set(entries.map(({ filePath }) => filePath))];
+		const linesByPath = new Map(await Promise.all(
+			filePaths.map(async (filePath) => [filePath, await this.readLines(filePath)] as const)
+		));
+
+		return entries.flatMap((entry) => {
+			const lines = linesByPath.get(entry.filePath);
+			if (!lines) return [];
+			return [{ entry, preview: lines[entry.selection.startLine]?.trim() ?? '' }];
+		});
+	}
+
+	private async readLines(filePath: string): Promise<string[] | null> {
+		const file = this.getFile(filePath);
+		if (!file) return null;
+
+		try {
+			return (await this.app.vault.cachedRead(file)).split('\n');
+		} catch {
+			// The note can disappear from disk before Obsidian notices
+			return null;
+		}
+	}
+
+	private queueNavigation(target: NavigationDirection | HistoryEntry): void {
+		this.navigationQueue.push(target);
 		void this.processNavigationQueue();
 	}
 
@@ -242,18 +281,20 @@ export default class CursorHistoryPlugin extends Plugin {
 		this.isProcessingNavigation = true;
 
 		try {
-			let direction = this.navigationQueue.shift();
-			while (direction) {
+			let target = this.navigationQueue.shift();
+			while (target) {
 				try {
-					if (direction === 'back') {
+					if (target === 'back') {
 						await this.goBack();
-					} else {
+					} else if (target === 'forward') {
 						await this.goForward();
+					} else {
+						await this.goTo(target);
 					}
 				} catch (error) {
 					console.error('Cursor History navigation failed', error);
 				}
-				direction = this.navigationQueue.shift();
+				target = this.navigationQueue.shift();
 			}
 		} finally {
 			this.isProcessingNavigation = false;
@@ -317,13 +358,23 @@ export default class CursorHistoryPlugin extends Plugin {
 		if (entry) await this.navigateTo(entry);
 	}
 
+	private async goTo(target: HistoryEntry): Promise<void> {
+		if (!this.getFile(target.filePath)) {
+			new Notice('This note no longer exists.');
+			return;
+		}
+
+		const entry = this.navStack.goTo(target);
+		if (entry) await this.navigateTo(entry);
+	}
+
 	private async navigateTo(entry: HistoryEntry): Promise<void> {
 		const navigationSequence = ++this.navigationSequence;
 		this.isNavigating = true;
 
 		try {
-			const file = this.app.vault.getAbstractFileByPath(entry.filePath);
-			if (!(file instanceof TFile)) return;
+			const file = this.getFile(entry.filePath);
+			if (!file) return;
 
 			const leaf = await this.openInLeaf(file);
 			this.currentState = entry;
@@ -369,6 +420,11 @@ export default class CursorHistoryPlugin extends Plugin {
 			if (framesLeft > 1) window.requestAnimationFrame(() => correctScroll(framesLeft - 1));
 		};
 		window.requestAnimationFrame(() => correctScroll(MAX_SCROLL_CORRECTION_FRAMES));
+	}
+
+	private getFile(filePath: string): TFile | null {
+		const file = this.app.vault.getAbstractFileByPath(filePath);
+		return file instanceof TFile ? file : null;
 	}
 
 	private async openInLeaf(file: TFile): Promise<WorkspaceLeaf> {

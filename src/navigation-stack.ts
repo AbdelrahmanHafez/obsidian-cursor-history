@@ -50,6 +50,17 @@ export class NavigationStack {
 		}
 	}
 
+	getEntries(): readonly HistoryEntry[] {
+		return this.stack;
+	}
+
+	goTo(entry: HistoryEntry): HistoryEntry | null {
+		const index = this.stack.indexOf(entry);
+		if (index === -1) return null;
+		this.index = index;
+		return entry;
+	}
+
 	goBack(): HistoryEntry | null {
 		if (this.index <= 0) return null;
 		this.index--;
